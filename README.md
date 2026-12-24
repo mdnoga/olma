@@ -10,7 +10,7 @@ OLMA makes it easy to discover, configure, and manage local or LAN-based LLM pro
 - **Add/edit providers** — configure `baseURL`, `apiKey`, NPM package, and display name
 - **Add/remove models** — sync discovered models into your `opencode.json` config
 - **Save & backup** — writes to `~/.config/opencode/opencode.json` with automatic backups
-- **Environment variables** — manage `.env` files for API keys using `{env:VAR_NAME}` references
+- **Environment variables** — manage `~/.config/opencode/.env` values that OLMA uses to resolve `{env:VAR_NAME}` references. OpenCode does not read this file, so also set the variables in the shell you start it from
 
 ## Install
 
@@ -66,7 +66,7 @@ OLMA works with the `provider` section of `opencode.json` (v1 format):
         "Muse-Glimmer-30B-8bit": {
           "id": "Muse-Glimmer-30B-8bit",
           "name": "Muse-Glimmer-30B-8bit",
-          "tools": true
+          "tool_call": true
         }
       }
     }

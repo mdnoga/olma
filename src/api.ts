@@ -22,8 +22,12 @@ function buildModelsEndpoint(baseURL: string): string {
 	return `${base}/v1/models`;
 }
 
-function extractApiErrorMessage(err: unknown, context: string): string {
+function extractApiErrorMessage(err: unknown, context: string, timeoutMs: number): string {
 	if (err instanceof Error) {
+		if (err.name === 'TimeoutError' || err.name === 'AbortError') {
+			return `${context}: Request timed out (${timeoutMs / 1000}s) — endpoint not responding`;
+		}
+
 		let msg = err.message;
 
 		if (typeof msg === 'string' && msg.includes('Upstream request failed') && msg.includes('unavailable')) {
@@ -36,10 +40,6 @@ function extractApiErrorMessage(err: unknown, context: string): string {
 
 		if (msg.includes('ENOTFOUND') || msg.includes('resolve') || msg.includes('DNS')) {
 			return `${context}: DNS resolution failed — host name could not be resolved`;
-		}
-
-		if (msg.includes('timeout') || msg.includes('Timeout') || msg.includes('ABOR')) {
-			return `${context}: Request timed out (5s) — endpoint not responding`;
 		}
 
 		if (msg.includes('401') || msg.includes('Unauthorized') || msg.includes('invalid_api_key')) {
@@ -59,7 +59,14 @@ function extractApiErrorMessage(err: unknown, context: string): string {
 	return `${context}: Unknown error`;
 }
 
-export async function discoverModels(baseURL: string, apiKey?: string): Promise<DiscoveredModel[]> {
+const DISCOVERY_TIMEOUT_MS = 10_000;
+const HEALTH_TIMEOUT_MS = 5_000;
+
+export async function discoverModels(
+	baseURL: string,
+	apiKey?: string,
+	{ signal, timeoutMs = DISCOVERY_TIMEOUT_MS }: { signal?: AbortSignal; timeoutMs?: number } = {},
+): Promise<DiscoveredModel[]> {
 	const url = buildModelsEndpoint(baseURL);
 	const headers: Record<string, string> = {
 		'Content-Type': 'application/json',
@@ -72,10 +79,13 @@ export async function discoverModels(baseURL: string, apiKey?: string): Promise<
 
 	let response: Response;
 	try {
-		response = await fetch(url, { headers });
+		response = await fetch(url, {
+			headers,
+			signal: AbortSignal.any([AbortSignal.timeout(timeoutMs), ...(signal ? [signal] : [])]),
+		});
 	} catch (err) {
 		logDebug(`discoverModels: fetch error: ${err instanceof Error ? err.message : String(err)}`);
-		throw new Error(extractApiErrorMessage(err, 'Model discovery'));
+		throw new Error(extractApiErrorMessage(err, 'Model discovery', timeoutMs));
 	}
 
 	if (!response.ok) {
@@ -91,14 +101,13 @@ export async function discoverModels(baseURL: string, apiKey?: string): Promise<
 		throw new Error(`Model discovery failed: ${detail}`);
 	}
 
-	const data = (await response.json()) as { data: Array<{ id: string; name?: string; object?: string; created?: number; owned_by?: string }> };
-	const rawModels: Array<{
-		id: string;
-		name?: string;
-		object?: string;
-		created?: number;
-		owned_by?: string;
-	}> = data.data ?? [];
+	let data: { data?: Array<{ id: string; name?: string; object?: string; created?: number; owned_by?: string }> };
+	try {
+		data = (await response.json()) as typeof data;
+	} catch (err) {
+		throw new Error(extractApiErrorMessage(err, 'Model discovery', timeoutMs));
+	}
+	const rawModels = data.data ?? [];
 
 	logDebug(`discoverModels: found ${rawModels.length} models`);
 
@@ -111,31 +120,20 @@ export async function discoverModels(baseURL: string, apiKey?: string): Promise<
 	}));
 }
 
-export async function checkProviderHealth(baseURL: string, apiKey?: string): Promise<ProviderHealth> {
+export async function checkProviderHealth(
+	baseURL: string,
+	apiKey?: string,
+	timeoutMs = HEALTH_TIMEOUT_MS,
+): Promise<ProviderHealth> {
 	try {
 		const url = buildModelsEndpoint(baseURL);
-	const headers: Record<string, string> = {};
-	if (apiKey && apiKey !== 'dummy-key') {
-		headers['Authorization'] = `Bearer ${apiKey}`;
-	}
-
-	logDebug(`checkProviderHealth: GET ${url}`);
-
-		const controller = new AbortController();
-		const timeoutId = setTimeout(() => controller.abort(), 5000);
-
-		let response: Response;
-		try {
-			response = await fetch(url, { headers, signal: controller.signal });
-		} catch (err) {
-			clearTimeout(timeoutId);
-			logDebug(`checkProviderHealth: fetch error: ${err instanceof Error ? err.message : String(err)}`);
-			return {
-				reachable: false,
-				error: extractApiErrorMessage(err, 'Health check'),
-			};
+		const headers: Record<string, string> = {};
+		if (apiKey && apiKey !== 'dummy-key') {
+			headers['Authorization'] = `Bearer ${apiKey}`;
 		}
-		clearTimeout(timeoutId);
+
+		logDebug(`checkProviderHealth: GET ${url}`);
+		const response = await fetch(url, { headers, signal: AbortSignal.timeout(timeoutMs) });
 
 		if (!response.ok) {
 			let detail = response.statusText;
@@ -155,21 +153,13 @@ export async function checkProviderHealth(baseURL: string, apiKey?: string): Pro
 
 		const data = (await response.json()) as { data?: unknown[] };
 		const modelCount = data.data?.length ?? 0;
-
 		logDebug(`checkProviderHealth: OK, ${modelCount} models`);
-
-		return {
-			reachable: true,
-			modelCount,
-		};
+		return { reachable: true, modelCount };
 	} catch (err) {
-		if (err instanceof Error && err.name === 'AbortError') {
-			return { reachable: false, error: 'Timeout (5s) — endpoint not responding' };
-		}
-		logDebug(`checkProviderHealth: unexpected error: ${err instanceof Error ? err.message : String(err)}`);
+		logDebug(`checkProviderHealth: error: ${err instanceof Error ? err.message : String(err)}`);
 		return {
 			reachable: false,
-			error: extractApiErrorMessage(err, 'Health check'),
+			error: extractApiErrorMessage(err, 'Health check', timeoutMs),
 		};
 	}
 }

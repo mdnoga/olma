@@ -2,7 +2,7 @@ import { useInput } from 'ink';
 import { type FC, useEffect } from 'react';
 import { Box, Text } from 'ink';
 import { checkProviderHealth } from '../api';
-import { getProviders, getProviderModels, getProviderBaseURL, getProviderApiKey } from '../config';
+import { getProviders, getProviderModels, getProviderBaseURL, getProviderApiKey, getModelToolSupport } from '../config';
 import type { OpencodeConfig, Screen } from '../types';
 
 interface ProviderHealthInfo {
@@ -15,6 +15,7 @@ interface HomeScreenProps {
 	config: OpencodeConfig;
 	error: string | null;
 	screen: Screen;
+	inputActive: boolean;
 	selectedProvider: string | null;
 	setSelectedProvider: (id: string | null) => void;
 	setScreen: (s: Screen) => void;
@@ -30,6 +31,7 @@ interface HomeScreenProps {
 
 export const HomeScreen: FC<HomeScreenProps> = ({
 	config,
+	inputActive,
 	error,
 	selectedProvider,
 	setSelectedProvider,
@@ -44,7 +46,7 @@ export const HomeScreen: FC<HomeScreenProps> = ({
 	onDiscoverModels,
 }) => {
 		useInput((input, key) => {
-		if (key.ctrl || key.meta) return;
+		if (!inputActive || key.ctrl || key.meta) return;
 		if (key.escape || input === 'q' || input === 'Q') {
 			onQuit();
 		} else if (input === 'p') {
@@ -166,7 +168,7 @@ export const HomeScreen: FC<HomeScreenProps> = ({
 									<Text key={mk} color="gray">
 										{'  '}
 										{models[mk].name ?? mk}
-										{(models[mk]?.tools ?? models[mk]?.capabilities?.tools) && '  [tools]'}
+										{getModelToolSupport(models[mk]) && '  [tools]'}
 									</Text>
 								))
 							)}

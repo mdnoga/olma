@@ -1,4 +1,4 @@
-import { describe, expect, test } from 'bun:test';
+import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
 import { mkdtempSync, writeFileSync, readFileSync, readdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -14,6 +14,11 @@ import {
 	saveConfig,
 	backupConfig,
 	resolveEnvReferences,
+	createModelConfig,
+	loadEnvFile,
+	saveEnvFile,
+	saveConfigWithBackup,
+	renameProvider,
 } from './config';
 import type { OpencodeConfig, DiscoveredModel, ModelConfig } from './types';
 
@@ -211,5 +216,123 @@ describe('config file location', () => {
 describe('resolveEnvReferences', () => {
 	test('resolves multiple references from a supplied env', () => {
 		expect(resolveEnvReferences('{env:HOST}:{env:PORT}', { HOST: 'h', PORT: '1' })).toBe('h:1');
+	});
+});
+
+describe('updateProviderConfig field handling', () => {
+	test('keeps options the form does not manage', () => {
+		const config: OpencodeConfig = {
+			provider: { local: { options: { baseURL: 'http://a/v1', apiKey: 'k', timeout: 600000 } } },
+		};
+		const updated = updateProviderConfig(config, 'local', { baseURL: 'http://b/v1', apiKey: 'k' });
+		expect(updated.options).toEqual({ baseURL: 'http://b/v1', apiKey: 'k', timeout: 600000 });
+	});
+
+	test('still clears an API key that was blanked in the form', () => {
+		const config: OpencodeConfig = {
+			provider: { local: { options: { baseURL: 'http://a/v1', apiKey: 'k', timeout: 5 } } },
+		};
+		const updated = updateProviderConfig(config, 'local', { baseURL: 'http://a/v1', apiKey: undefined });
+		expect(updated.options).toEqual({ baseURL: 'http://a/v1', timeout: 5 });
+	});
+});
+
+describe('v2 configs', () => {
+	const config: OpencodeConfig = {
+		providers: { a: { settings: { baseURL: 'http://a/v1', timeout: 5 } }, b: {} },
+		agents: { build: { model: 'a/m' }, plan: { model: 'ab/m' } },
+	};
+
+	test('an unchanged edit keeps settings and adds no package', () => {
+		const updated = updateProviderConfig(config, 'a', { name: '', npmPackage: '', baseURL: 'http://a/v1' });
+		expect(JSON.parse(JSON.stringify(updated))).toEqual({ settings: { baseURL: 'http://a/v1', timeout: 5 } });
+	});
+
+	test('renaming keeps order and updates only matching references', () => {
+		const renamed = renameProvider(config, 'a', 'z');
+		expect(Object.keys(renamed.providers!)).toEqual(['z', 'b']);
+		expect(renamed.agents).toEqual({ build: { model: 'z/m' }, plan: { model: 'ab/m' } });
+	});
+});
+
+describe('createModelConfig', () => {
+	test('writes tool_call, the v1 key OpenCode reads', () => {
+		const model = createModelConfig({ provider: {} }, { id: 'm', name: 'm' }, { tools: false });
+		expect(model.tool_call).toBe(false);
+		expect('tools' in model).toBe(false);
+	});
+});
+
+describe('loadConfig', () => {
+	const load = (content: string) => {
+		const dir = mkdtempSync(join(tmpdir(), 'olma-test-'));
+		writeFileSync(join(dir, 'opencode.jsonc'), content);
+		return loadConfig(dir);
+	};
+
+	test('accepts trailing commas before newlines and comments', () => {
+		expect(load('{\n  "a": [1, 2,\n  ],\n  "b": "x,}", // note\n  /* c */\n}\n')).toEqual({ a: [1, 2], b: 'x,}' });
+	});
+
+	test('converts the ineffective v1 `tools` key older OLMA versions wrote', () => {
+		const config = load('{"provider":{"p":{"models":{"m":{"id":"m","tools":false}}}}}');
+		expect(config.provider?.p?.models?.m).toEqual({ id: 'm', tool_call: false });
+	});
+});
+
+describe('.env file', () => {
+	let dir: string;
+	const previous = process.env.OLMA_CONFIG_DIR;
+	beforeEach(() => {
+		dir = mkdtempSync(join(tmpdir(), 'olma-test-'));
+		process.env.OLMA_CONFIG_DIR = dir;
+	});
+	afterEach(() => {
+		if (previous === undefined) delete process.env.OLMA_CONFIG_DIR;
+		else process.env.OLMA_CONFIG_DIR = previous;
+	});
+	const write = (content: string) => writeFileSync(join(dir, '.env'), content);
+	const read = () => readFileSync(join(dir, '.env'), 'utf-8');
+
+	test('saving unchanged variables leaves the file byte-identical', () => {
+		const original = "# notes\n\nA=1\nexport Q='he said \"hi\"'\n";
+		write(original);
+		saveEnvFile(loadEnvFile());
+		expect(read()).toBe(original);
+	});
+
+	test('edits, removes and appends variables around existing comments', () => {
+		write('# notes\nA=1\nB=2\n# end\n');
+		saveEnvFile({ A: '9', C: '3' });
+		expect(read()).toBe('# notes\nA=9\n# end\nC=3\n');
+	});
+
+	test('round-trips values with quotes and backslashes', () => {
+		const env = { A: 'he said "hi"', B: 'C:\\dir "x\\"', C: "it's", D: '"quoted"', E: 'a#b=c d' };
+		saveEnvFile(env);
+		expect(loadEnvFile()).toEqual(env);
+	});
+
+	test('reads variables declared with export', () => {
+		write('export KEY=abc\n');
+		expect(loadEnvFile()).toEqual({ KEY: 'abc' });
+	});
+});
+
+describe('saveConfigWithBackup', () => {
+	test('keeps the ten newest backups and leaves old-style ones alone', () => {
+		const dir = mkdtempSync(join(tmpdir(), 'olma-test-'));
+		writeFileSync(join(dir, 'opencode.json'), '{}');
+		writeFileSync(join(dir, 'opencode.json.backup.123'), 'old');
+		for (let i = 1; i <= 12; i++) writeFileSync(join(dir, `opencode.json.backup.olma-${i}`), '');
+
+		saveConfigWithBackup({ model: 'x' }, dir);
+
+		const names = readdirSync(dir);
+		const managed = names.filter((n) => n.includes('.backup.olma-'));
+		expect(managed.length).toBe(10);
+		expect(managed).toContain('opencode.json.backup.olma-12');
+		expect(managed).not.toContain('opencode.json.backup.olma-3');
+		expect(names).toContain('opencode.json.backup.123');
 	});
 });
