@@ -1,10 +1,10 @@
-import { useState, useEffect, useCallback, type FC } from 'react';
+import { useState, useEffect, useCallback, useRef, type FC } from 'react';
 import { Box, Text, useApp } from 'ink';
 import {
 	loadConfig,
-	saveConfig,
+	saveConfigWithBackup,
 	getProviders,
-	backupConfig,
+	renameProvider,
 	getProviderBaseURL,
 	getProviderApiKey,
 	getEnvVarReferences,
@@ -26,9 +26,11 @@ import { HomeScreen } from './HomeScreen';
 import { ProvidersScreen } from './ProvidersScreen';
 import { ModelsScreen } from './ModelsScreen';
 import { EnvScreen } from './EnvScreen';
+import { ConfirmDialog, type Confirmation } from './ConfirmDialog';
 
 interface ProviderFormData {
 	providerId: string;
+	originalId?: string;
 	name: string;
 	baseURL: string;
 	apiKey: string;
@@ -52,6 +54,33 @@ export const App: FC = () => {
 		Record<string, { reachable: boolean; error?: string; modelCount?: number }>
 	>({});
 	const [envVars, setEnvVars] = useState<Record<string, string>>({});
+	const [confirmation, setConfirmation] = useState<Confirmation | null>(null);
+	const discovery = useRef<AbortController | null>(null);
+
+	// Called whenever the user moves on, so a late response can't change the
+	// screen underneath them.
+	const cancelDiscovery = useCallback(() => {
+		discovery.current?.abort();
+		discovery.current = null;
+		setProviderLoading(false);
+	}, []);
+
+	const navigate = useCallback(
+		(next: Screen) => {
+			cancelDiscovery();
+			setError(null);
+			setScreen(next);
+		},
+		[cancelDiscovery],
+	);
+
+	const confirm = useCallback(
+		(next: Confirmation) => {
+			cancelDiscovery();
+			setConfirmation(next);
+		},
+		[cancelDiscovery],
+	);
 
 	useEffect(() => {
 		const env = loadEnvFile();
@@ -69,26 +98,22 @@ export const App: FC = () => {
 		}
 	}, []);
 
-	const clearStatus = useCallback(() => {
-		if (statusMessage) {
-			const t = setTimeout(() => setStatusMessage(null), 3000);
-			return () => clearTimeout(t);
-		}
+	useEffect(() => {
+		if (!statusMessage) return;
+		const timer = setTimeout(() => setStatusMessage(null), 3000);
+		return () => clearTimeout(timer);
 	}, [statusMessage]);
 
-	useEffect(() => {
-		clearStatus();
-	}, [statusMessage, clearStatus]);
-
-	const handleSave = useCallback(() => {
-		if (!config) return;
+	const handleSave = useCallback((): boolean => {
+		if (!config) return false;
 		try {
-			backupConfig();
-			saveConfig(config);
+			saveConfigWithBackup(config);
 			setUnsavedChanges(false);
 			setStatusMessage('Config saved successfully');
+			return true;
 		} catch (err) {
 			setError(err instanceof Error ? err.message : 'Failed to save config');
+			return false;
 		}
 	}, [config]);
 
@@ -99,12 +124,12 @@ export const App: FC = () => {
 				name: data.name,
 				baseURL: data.baseURL,
 				apiKey: data.apiKey || undefined,
-				npmPackage: data.npmPackage || undefined,
+				npmPackage: data.npmPackage,
 			});
 			setConfig(withProvider(config, data.providerId, provider));
 			setUnsavedChanges(true);
-			setScreen('providers');
 			setSelectedProvider(data.providerId);
+			setStatusMessage(`Provider "${data.providerId}" added — press s to save`);
 		},
 		[config],
 	);
@@ -112,17 +137,20 @@ export const App: FC = () => {
 	const handleUpdateProvider = useCallback(
 		(data: ProviderFormData) => {
 			if (!config) return;
-			const provider = updateProviderConfig(config, data.providerId, {
+			const oldId = data.originalId ?? data.providerId;
+			const base = oldId === data.providerId ? config : renameProvider(config, oldId, data.providerId);
+			const provider = updateProviderConfig(base, data.providerId, {
 				name: data.name,
 				baseURL: data.baseURL,
 				apiKey: data.apiKey || undefined,
-				npmPackage: data.npmPackage || undefined,
+				npmPackage: data.npmPackage,
 			});
-			setConfig(withProvider(config, data.providerId, provider));
+			setConfig(withProvider(base, data.providerId, provider));
 			setUnsavedChanges(true);
-			setScreen('providers');
+			if (selectedProvider === oldId) setSelectedProvider(data.providerId);
+			setStatusMessage(`Provider "${data.providerId}" updated — press s to save`);
 		},
-		[config],
+		[config, selectedProvider],
 	);
 
 	const handleDeleteProvider = useCallback(
@@ -134,7 +162,6 @@ export const App: FC = () => {
 			if (selectedProvider === providerId) {
 				setSelectedProvider(null);
 			}
-			setScreen('providers');
 		},
 		[config, selectedProvider],
 	);
@@ -203,58 +230,69 @@ export const App: FC = () => {
 				return;
 			}
 			const apiKey = getProviderApiKey(provider ?? {});
+			discovery.current?.abort();
+			const request = new AbortController();
+			discovery.current = request;
 			setProviderLoading(true);
 			setError(null);
 			try {
-				const models = await discoverModels(baseURL, apiKey);
+				const models = await discoverModels(baseURL, apiKey, { signal: request.signal });
+				if (discovery.current !== request) return;
 				setDiscoveredModels(models);
-				setScreen('models' as Screen);
+				setScreen('models');
 				setSelectedProvider(providerId);
 				setSelectedModel(null);
 				setStatusMessage(`Discovered ${models.length} model(s) from "${providerId}"`);
 			} catch (err) {
+				if (discovery.current !== request) return;
 				setError(err instanceof Error ? err.message : 'Failed to discover models');
 				setDiscoveredModels([]);
 			} finally {
-				setProviderLoading(false);
+				if (discovery.current === request) {
+					discovery.current = null;
+					setProviderLoading(false);
+				}
 			}
 		},
 		[config],
 	);
 
 	const handleBack = useCallback(() => {
-		setError(null);
-		if (screen === 'providers' && selectedProvider) {
-			setScreen('home');
-			setSelectedProvider(null);
-		} else if (screen === 'models') {
-			if (selectedProvider) {
-				setScreen('providers');
-			} else {
-				setScreen('home');
-			}
-		} else if (screen === 'env') {
-			setScreen('home');
-		} else {
-			setScreen('home');
+		if (screen === 'models' && selectedProvider) {
+			navigate('providers');
+			return;
 		}
-	}, [screen, selectedProvider]);
+		if (screen === 'providers') setSelectedProvider(null);
+		navigate('home');
+	}, [screen, selectedProvider, navigate]);
 
 	const handleSaveEnv = useCallback((newEnv: Record<string, string>) => {
 		try {
 			saveEnvFile(newEnv);
 			setEnvVars(newEnv);
 			setStatusMessage('Environment file saved');
-			setTimeout(() => setStatusMessage(null), 2000);
 		} catch (err) {
 			setError(err instanceof Error ? err.message : 'Failed to save .env');
 		}
 	}, []);
 
 	const handleQuit = useCallback(() => {
-		logDebug('handleQuit: calling exit()');
-		exit();
-	}, [exit]);
+		const quit = () => {
+			logDebug('handleQuit: calling exit()');
+			exit();
+		};
+		if (!unsavedChanges) {
+			quit();
+			return;
+		}
+		confirm({
+			message: 'You have unsaved changes.',
+			actions: [
+				{ key: 's', label: 'Save and quit', run: () => handleSave() && quit() },
+				{ key: 'y', label: 'Quit without saving', run: quit },
+			],
+		});
+	}, [exit, unsavedChanges, confirm, handleSave]);
 
 	if (loading) {
 		return (
@@ -279,7 +317,10 @@ export const App: FC = () => {
 		selectedProvider,
 		selectedModel,
 		setSelectedProvider,
-		setScreen,
+		setScreen: navigate,
+		inputActive: !confirmation,
+		onConfirm: confirm,
+		onCancelDiscovery: cancelDiscovery,
 		unsavedChanges,
 		providerLoading,
 		discoveredModels,
@@ -319,5 +360,10 @@ export const App: FC = () => {
 			screenComponent = <HomeScreen {...ctx} />;
 	}
 
-	return <>{screenComponent}</>;
+	return (
+		<>
+			{screenComponent}
+			{confirmation && <ConfirmDialog confirmation={confirmation} onClose={() => setConfirmation(null)} />}
+		</>
+	);
 };

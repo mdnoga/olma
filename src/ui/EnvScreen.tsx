@@ -1,11 +1,14 @@
-import { useInput } from 'ink';
+import { useInput, useWindowSize } from 'ink';
 import { useState, useCallback, type FC } from 'react';
 import { Box, Text } from 'ink';
 import { maskSecret } from '../config';
-import type { OpencodeConfig, Screen } from '../types';
+import type { Confirmation } from './ConfirmDialog';
+import { MoreRows } from './MoreRows';
+import { clampIndex, printable, visibleRange } from './input';
 
 interface EnvScreenProps {
-	config: OpencodeConfig;
+	inputActive: boolean;
+	onConfirm: (confirmation: Confirmation) => void;
 	envVars: Record<string, string>;
 	envRefs: string[];
 	statusMessage: string | null;
@@ -18,7 +21,8 @@ interface EnvScreenProps {
 type EnvFormMode = 'list' | 'add';
 
 export const EnvScreen: FC<EnvScreenProps> = ({
-	config,
+	inputActive,
+	onConfirm,
 	envVars,
 	envRefs,
 	statusMessage,
@@ -27,13 +31,24 @@ export const EnvScreen: FC<EnvScreenProps> = ({
 	onBack,
 	onQuit,
 }) => {
-	const [listIndex, setListIndex] = useState(0);
+	const [rawListIndex, setListIndex] = useState(0);
+	const [editingKey, setEditingKey] = useState<string | null>(null);
+	const [formError, setFormError] = useState<string | null>(null);
+	const { rows } = useWindowSize();
 	const [formMode, setFormMode] = useState<EnvFormMode>('list');
 	const [formValues, setFormValues] = useState<Record<string, string>>({ key: '', value: '' });
 	const [activeField, setActiveField] = useState<'key' | 'value'>('key');
 
 	const envEntries = Object.entries(envVars);
-	const isEditing = envEntries.length > 0;
+	const listIndex = clampIndex(rawListIndex, envEntries.length);
+
+	const openForm = (key: string | null, value: string) => {
+		setEditingKey(key);
+		setFormError(null);
+		setFormValues({ key: key ?? '', value });
+		setActiveField(key === null ? 'key' : 'value');
+		setFormMode('add');
+	};
 
 	const getResolvedValue = useCallback(
 		(varName: string): string => {
@@ -43,7 +58,7 @@ export const EnvScreen: FC<EnvScreenProps> = ({
 	);
 
 	useInput((input, key) => {
-		if (key.ctrl || key.meta) return;
+		if (!inputActive || key.ctrl || key.meta) return;
 
 		if (formMode === 'add') {
 			if (key.escape) {
@@ -55,8 +70,15 @@ export const EnvScreen: FC<EnvScreenProps> = ({
 				return;
 			}
 			if (key.return) {
-				if (formValues.key.trim()) {
-					const newEnv = { ...envVars, [formValues.key.trim()]: formValues.value };
+				const name = formValues.key.trim();
+				if (name && name !== editingKey && name in envVars) {
+					setFormError(`"${name}" already exists`);
+					return;
+				}
+				if (name) {
+					const newEnv = { ...envVars };
+					if (editingKey !== null && editingKey !== name) delete newEnv[editingKey];
+					newEnv[name] = formValues.value;
 					onSaveEnv(newEnv);
 				}
 				setFormMode('list');
@@ -71,42 +93,42 @@ export const EnvScreen: FC<EnvScreenProps> = ({
 				}));
 				return;
 			}
-			if (input && input.length === 1) {
+			const text = printable(input);
+			if (text) {
+				setFormError(null);
 				setFormValues((prev) => ({
 					...prev,
-					[activeField]: prev[activeField] + input,
+					[activeField]: prev[activeField] + text,
 				}));
 			}
 			return;
 		}
 
 		if (key.upArrow) {
-			setListIndex((prev) => Math.max(0, prev - 1));
+			setListIndex(clampIndex(listIndex - 1, envEntries.length));
 		} else if (key.downArrow) {
-			setListIndex((prev) => Math.min(envEntries.length - 1, prev + 1));
+			setListIndex(clampIndex(listIndex + 1, envEntries.length));
 		} else if (key.return) {
-			if (envEntries.length > 0) {
-				const [k, currentVal] = envEntries[listIndex];
-				if (k) {
-					setFormValues({ key: k, value: currentVal ?? '' });
-					setActiveField('value');
-					setFormMode('add');
-				}
-			}
+			const entry = envEntries[listIndex];
+			if (entry) openForm(entry[0], entry[1]);
 		} else if (input === 'a') {
-			setFormValues({ key: '', value: '' });
-			setActiveField('key');
-			setFormMode('add');
+			openForm(null, '');
 		} else if (input === 's') {
 			onSaveEnv(envVars);
 		} else if (input === 'd') {
-			if (envEntries.length > 0) {
-				const [k] = envEntries[listIndex];
-				if (k) {
-					const newEnv = { ...envVars };
-					delete newEnv[k];
-					onSaveEnv(newEnv);
-				}
+			const entry = envEntries[listIndex];
+			if (entry) {
+				const [name] = entry;
+				onConfirm({
+					message: `Delete "${name}" from .env? This is written immediately.`,
+					actions: [
+						{
+							key: 'y',
+							label: 'Delete',
+							run: () => onSaveEnv(Object.fromEntries(envEntries.filter(([k]) => k !== name))),
+						},
+					],
+				});
 			}
 		} else if (input === 'q') {
 			onQuit();
@@ -115,10 +137,20 @@ export const EnvScreen: FC<EnvScreenProps> = ({
 		}
 	});
 
+	// About 30 lines of surrounding UI and 7 per variable.
+	const { start, end } = visibleRange(listIndex, envEntries.length, Math.max(1, Math.floor((rows - 30) / 7)));
+
 	const renderList = () => (
 		<Box flexDirection="column" padding={1}>
 			<Box borderStyle="round" borderColor="blue" flexDirection="column" padding={1} marginBottom={1}>
 				<Text bold color="blue">  Environment Variables (.env) </Text>
+			</Box>
+
+			<Box marginBottom={1} paddingX={2}>
+				<Text color="yellow">
+					Note: OpenCode does not read this file. For {'{env:NAME}'} to work there, also set the variable in
+					the shell you start OpenCode from. OLMA itself uses these values for discovery and health checks.
+				</Text>
 			</Box>
 
 			{statusMessage && (
@@ -148,14 +180,15 @@ export const EnvScreen: FC<EnvScreenProps> = ({
 				</Box>
 			)}
 
+			<MoreRows direction="↑" count={start} />
 			{envEntries.length === 0 ? (
 				<Box padding={1} marginBottom={1}>
 					<Text color="gray">  No environment variables configured.</Text>
 					<Text color="gray">  Press 'a' to add one.</Text>
 				</Box>
 			) : (
-				envEntries.map(([key, value], i) => {
-					const isSelected = i === listIndex;
+				envEntries.slice(start, end).map(([key, value]) => {
+					const isSelected = key === envEntries[listIndex]?.[0];
 					const isReferenced = envRefs.includes(key);
 					return (
 						<Box
@@ -176,6 +209,7 @@ export const EnvScreen: FC<EnvScreenProps> = ({
 					);
 				})
 			)}
+			<MoreRows direction="↓" count={envEntries.length - end} />
 
 			<Box borderStyle="round" borderColor="gray" flexDirection="column" padding={1} marginTop={1}>
 				<Text bold color="gray">  Controls </Text>
@@ -199,7 +233,7 @@ export const EnvScreen: FC<EnvScreenProps> = ({
 			<Box borderStyle="round" borderColor="cyan" flexDirection="column" padding={1} marginBottom={1}>
 				<Text bold color="cyan">
 					{' '}
-					{formValues.key ? 'Edit' : 'Add'} Environment Variable
+					{editingKey !== null ? 'Edit' : 'Add'} Environment Variable
 				</Text>
 			</Box>
 
@@ -226,6 +260,8 @@ export const EnvScreen: FC<EnvScreenProps> = ({
 					</Box>
 				</Box>
 			</Box>
+
+			{formError && <Text color="red">  ⚠ {formError}</Text>}
 
 			<Box borderStyle="round" borderColor="gray" flexDirection="column" padding={1} marginTop={1}>
 				<Text bold color="gray">  Form Controls </Text>

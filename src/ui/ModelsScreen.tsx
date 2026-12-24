@@ -1,11 +1,17 @@
-import { useInput } from 'ink';
+import { useInput, useWindowSize } from 'ink';
 import { useState, type FC } from 'react';
 import { Box, Text } from 'ink';
-import { getProviders, getProviderModels, getProviderBaseURL, buildModelList } from '../config';
+import { getProviders, getProviderModels, getProviderBaseURL, buildModelList, getModelToolSupport } from '../config';
 import type { OpencodeConfig, Screen, DiscoveredModel } from '../types';
+import type { Confirmation } from './ConfirmDialog';
+import { MoreRows } from './MoreRows';
+import { clampIndex, printable, visibleRange } from './input';
 
 interface ModelsScreenProps {
 	config: OpencodeConfig;
+	inputActive: boolean;
+	onConfirm: (confirmation: Confirmation) => void;
+	onCancelDiscovery: () => void;
 	selectedProvider: string | null;
 	setScreen: (s: Screen) => void;
 	unsavedChanges: boolean;
@@ -38,6 +44,9 @@ const FORM_FIELDS = [
 
 export const ModelsScreen: FC<ModelsScreenProps> = ({
 	config,
+	inputActive,
+	onConfirm,
+	onCancelDiscovery,
 	selectedProvider,
 	unsavedChanges,
 	providerLoading,
@@ -53,7 +62,8 @@ export const ModelsScreen: FC<ModelsScreenProps> = ({
  	onQuit,
  }) => {
 	const [formMode, setFormMode] = useState<ModelFormMode>('list');
-	const [listIndex, setListIndex] = useState(0);
+	const [rawListIndex, setListIndex] = useState(0);
+	const { rows } = useWindowSize();
 	const [formValues, setFormValues] = useState<Record<string, string>>({});
 	const [activeField, setActiveField] = useState(0);
 	const [toolsSupported, setToolsSupported] = useState(true);
@@ -70,10 +80,24 @@ export const ModelsScreen: FC<ModelsScreenProps> = ({
 	// otherwise every configured model would look "not on server".
 	const hasDiscovered = discoveredModels.length > 0;
 	const staleEntries = hasDiscovered ? modelList.filter((e) => !e.onServer && e.inConfig) : [];
-	const clampListIndex = (removedCount = 1) =>
-		setListIndex((prev) => Math.max(0, Math.min(prev, modelList.length - 1 - removedCount)));
+	const listIndex = clampIndex(rawListIndex, modelList.length);
+
+	const openForm = (entry: (typeof modelList)[number]) => {
+		onCancelDiscovery();
+		setFormValues({ name: entry.name, context: '', output: '' });
+		setToolsSupported(true);
+		setActiveField(0);
+		setFormMode('add');
+	};
+
+	const confirmRemove = (modelId: string) =>
+		onConfirm({
+			message: `Remove model "${modelId}" and its settings from the config?`,
+			actions: [{ key: 'y', label: 'Remove', run: () => onRemoveModel(providerId, modelId) }],
+		});
 
 	useInput((input, key) => {
+		if (!inputActive) return;
 		if (formMode === 'add') {
 			if (key.ctrl || key.meta) return;
 			if (key.escape) {
@@ -108,27 +132,16 @@ export const ModelsScreen: FC<ModelsScreenProps> = ({
 				}
 				return;
 			}
-			if (input && input.length === 1) {
-				const field = FORM_FIELDS[activeField];
-				if (field.type === 'toggle') {
-					if (input === ' ' || input === 't' || input === 'y' || input === 'T' || input === 'Y') {
-						setToolsSupported((prev) => !prev);
-					}
-					return;
+			const field = FORM_FIELDS[activeField];
+			if (field.type === 'toggle') {
+				if ([' ', 't', 'y', 'T', 'Y'].includes(input)) {
+					setToolsSupported((prev) => !prev);
 				}
-				if (field.type === 'number') {
-					if (/\d/.test(input)) {
-						setFormValues((prev) => ({
-							...prev,
-							[field.key]: (prev[field.key] ?? '') + input,
-						}));
-					}
-					return;
-				}
-				setFormValues((prev) => ({
-					...prev,
-					[field.key]: (prev[field.key] ?? '') + input,
-				}));
+				return;
+			}
+			const text = field.type === 'number' ? input.replace(/\D/g, '') : printable(input);
+			if (text) {
+				setFormValues((prev) => ({ ...prev, [field.key]: (prev[field.key] ?? '') + text }));
 			}
 			return;
 		}
@@ -136,44 +149,30 @@ export const ModelsScreen: FC<ModelsScreenProps> = ({
 		if (key.ctrl || key.meta) return;
 
 		if (key.upArrow) {
-			setListIndex((prev) => Math.max(0, prev - 1));
+			setListIndex(clampIndex(listIndex - 1, modelList.length));
 		} else if (key.downArrow) {
-			setListIndex((prev) => Math.min(modelList.length - 1, prev + 1));
+			setListIndex(clampIndex(listIndex + 1, modelList.length));
 		} else if (key.return) {
 			const entry = modelList[listIndex];
-			if (entry) {
-				if (entry.inConfig) {
-					onRemoveModel(providerId, entry.id);
-					if (!entry.onServer) clampListIndex();
-				} else if (entry.discovered) {
-					setFormValues({ name: entry.name, context: '', output: '' });
-					setToolsSupported(true);
-					setActiveField(0);
-					setFormMode('add');
-				}
-			}
+			if (entry?.inConfig) confirmRemove(entry.id);
+			else if (entry?.discovered) openForm(entry);
 		} else if (input === 'a') {
 			const entry = modelList[listIndex];
-			if (entry?.discovered && !entry.inConfig) {
-				setFormValues({ name: entry.name, context: '', output: '' });
-				setToolsSupported(true);
-				setActiveField(0);
-				setFormMode('add');
-			}
+			if (entry?.discovered && !entry.inConfig) openForm(entry);
 		} else if (input === 'r') {
 			if (providerId) {
 				onDiscoverModels(providerId);
 			}
 		} else if (input === 'd') {
 			const entry = modelList[listIndex];
-			if (entry?.inConfig) {
-				onRemoveModel(providerId, entry.id);
-				if (!entry.onServer) clampListIndex();
-			}
+			if (entry?.inConfig) confirmRemove(entry.id);
 		} else if (input === 'x') {
 			if (staleEntries.length > 0) {
-				onRemoveModels(providerId, staleEntries.map((e) => e.id));
-				clampListIndex(staleEntries.length);
+				const ids = staleEntries.map((e) => e.id);
+				onConfirm({
+					message: `Remove ${ids.length} model(s) the server no longer lists?`,
+					actions: [{ key: 'y', label: 'Remove', run: () => onRemoveModels(providerId, ids) }],
+				});
 			}
 		} else if (input === 's') {
 			onSave();
@@ -184,13 +183,34 @@ export const ModelsScreen: FC<ModelsScreenProps> = ({
 		}
 	});
 
+	// One line per model; about 24 lines of surrounding UI, incl. a confirmation.
+	const { start, end } = visibleRange(listIndex, modelList.length, Math.max(3, rows - 24));
+
+	const renderDetails = () => {
+		const entry = modelList[listIndex];
+		if (!entry) return null;
+		const tools = entry.config && getModelToolSupport(entry.config);
+		const details = [
+			entry.discovered?.owned_by && `Owner: ${entry.discovered.owned_by}`,
+			entry.config && `Name: ${entry.config.name ?? entry.id}`,
+			entry.config && `Tools: ${tools === undefined ? 'default' : tools ? 'yes' : 'no'}`,
+			entry.config?.limit && `Context: ${entry.config.limit.context.toLocaleString()}`,
+			entry.config?.limit && `Output: ${entry.config.limit.output.toLocaleString()}`,
+		].filter(Boolean);
+		return (
+			<Box marginTop={1}>
+				<Text color="gray" wrap="truncate-end">  {details.join('  ')}</Text>
+			</Box>
+		);
+	};
+
 	const renderList = () => (
 		<Box flexDirection="column" padding={1}>
-			<Box borderStyle="round" borderColor="blue" flexDirection="column" padding={1} marginBottom={1}>
+			<Box borderStyle="round" borderColor="blue" flexDirection="column" marginBottom={1}>
 				<Text bold color="blue">  Models — {providerName} </Text>
 			</Box>
 
-			<Box flexDirection="column" padding={1} marginBottom={1}>
+			<Box flexDirection="column" marginBottom={1}>
 				<Text color="gray">  Endpoint: {providerBaseURL}</Text>
 			</Box>
 
@@ -223,54 +243,32 @@ export const ModelsScreen: FC<ModelsScreenProps> = ({
 					<Text color="gray">  Press 'r' to discover models from {providerBaseURL}.</Text>
 				</Box>
 			) : modelList.length > 0 ? (
-				modelList.map((entry, i) => {
-					const isSelected = i === listIndex;
-					const isStale = hasDiscovered && entry.inConfig && !entry.onServer;
-					const cfg = entry.inConfig ? entry.config : null;
+				<Box flexDirection="column">
+					<MoreRows direction="↑" count={start} />
+					{modelList.slice(start, end).map((entry) => {
+						const isSelected = entry.id === modelList[listIndex]?.id;
+						const isStale = hasDiscovered && entry.inConfig && !entry.onServer;
+						const [color, label] = isStale
+							? ['yellow', '⚠ in config, not on server']
+							: entry.inConfig
+								? ['green', '✓ in config']
+								: ['gray', '○ not in config'];
 
-					return (
-						<Box
-							key={entry.id}
-							borderStyle={isSelected ? 'bold' : 'round'}
-							borderColor={isSelected ? 'cyan' : isStale ? 'yellow' : entry.inConfig ? 'green' : 'gray'}
-							flexDirection="column"
-							padding={1}
-							marginBottom={1}
-						>
-							<Box justifyContent="space-between">
-								<Text bold color={isSelected ? 'cyan' : 'white'}>
-									{' '}
+						return (
+							<Box key={entry.id} justifyContent="space-between">
+								<Text bold={isSelected} color={isSelected ? 'cyan' : 'white'} wrap="truncate-end">
+									{isSelected ? '› ' : '  '}
 									{entry.id}
 								</Text>
-								<Text color={isStale ? 'yellow' : entry.inConfig ? 'green' : 'gray'}>
-									{isStale
-										? '⚠ in config, not on server'
-										: entry.inConfig
-											? '✓ in config'
-											: '○ not in config'}
-								</Text>
-							</Box>
-							<Text color="gray">  {entry.discovered?.owned_by ?? (isStale ? 'no longer served by endpoint' : 'unknown')}</Text>
-							{cfg && (
-								<Box marginTop={1}>
-									<Text color="gray">  Name: {cfg.name ?? entry.id}</Text>
-									<Text color="gray">
-										{'  Tools: '}
-										{(cfg.tools ?? cfg.capabilities?.tools) ? 'yes' : 'no'}
-									</Text>
-									{cfg.limit && (
-										<Text color="gray">
-											{'  Context: '}
-											{cfg.limit.context.toLocaleString()}
-											{'  Output: '}
-											{cfg.limit.output.toLocaleString()}
-										</Text>
-									)}
+								<Box flexShrink={0} marginLeft={2}>
+									<Text color={color}>{label}</Text>
 								</Box>
-							)}
-						</Box>
-					);
-				})
+							</Box>
+						);
+					})}
+					<MoreRows direction="↓" count={modelList.length - end} />
+					{renderDetails()}
+				</Box>
 			) : null}
 
 			{providerLoading || modelList.length > 0 || error ? null : (
@@ -279,23 +277,15 @@ export const ModelsScreen: FC<ModelsScreenProps> = ({
 				</Box>
 			)}
 
-			<Box borderStyle="round" borderColor="gray" flexDirection="column" padding={1} marginTop={1}>
-				<Text bold color="gray">  Actions </Text>
-				<Box flexDirection="column" marginTop={1} paddingLeft={2}>
-					<Text color="white">  [↑/↓] Navigate</Text>
-					<Text color="white">  [Enter] Toggle add/remove</Text>
-					<Text color="white">  [a] Add selected to config</Text>
-					<Text color="white">  [d] Remove from config</Text>
-					{staleEntries.length > 0 && (
-						<Text color="yellow">  [x] Prune {staleEntries.length} stale model(s) not on server</Text>
-					)}
-					<Text color="white">  [r] Refresh / Discover</Text>
-					<Text color={unsavedChanges ? 'yellow' : 'white'}>
-						{'  [s] Save Config'} {unsavedChanges ? '(unsaved)' : ''}
-					</Text>
-					<Text color="white">  [q] Quit</Text>
-					<Text color="white">  [b] Back</Text>
-				</Box>
+			<Box borderStyle="round" borderColor="gray" flexDirection="column" paddingX={1} marginTop={1}>
+				<Text>[↑/↓] Navigate  [Enter] Toggle add/remove  [a] Add  [d] Remove  [r] Refresh</Text>
+				{staleEntries.length > 0 && (
+					<Text color="yellow">[x] Prune {staleEntries.length} stale model(s) not on server</Text>
+				)}
+				<Text>
+					<Text color={unsavedChanges ? 'yellow' : 'white'}>[s] Save Config{unsavedChanges ? ' (unsaved)' : ''}</Text>
+					{'  [b] Back  [q] Quit'}
+				</Text>
 			</Box>
 		</Box>
 	);

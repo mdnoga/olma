@@ -1,11 +1,15 @@
-import { useInput } from 'ink';
+import { useInput, useWindowSize } from 'ink';
 import { useState, type FC } from 'react';
 import { Box, Text } from 'ink';
 import { getProviders, getProviderModels, getProviderBaseURL, getProviderBaseURLRaw, getProviderApiKeyRaw, getProviderPackage, isConfigV2 } from '../config';
 import type { OpencodeConfig, Screen } from '../types';
+import type { Confirmation } from './ConfirmDialog';
+import { MoreRows } from './MoreRows';
+import { clampIndex, printable, visibleRange } from './input';
 
 interface ProviderFormData {
 	providerId: string;
+	originalId?: string;
 	name: string;
 	baseURL: string;
 	apiKey: string;
@@ -14,6 +18,9 @@ interface ProviderFormData {
 
 interface ProvidersScreenProps {
 	config: OpencodeConfig;
+	inputActive: boolean;
+	onConfirm: (confirmation: Confirmation) => void;
+	onCancelDiscovery: () => void;
 	selectedProvider: string | null;
 	setSelectedProvider: (id: string | null) => void;
 	setScreen: (s: Screen) => void;
@@ -42,7 +49,9 @@ const PROVIDER_FIELDS = [
 
 export const ProvidersScreen: FC<ProvidersScreenProps> = ({
 	config,
-	selectedProvider,
+	inputActive,
+	onConfirm,
+	onCancelDiscovery,
 	setSelectedProvider,
 	setScreen,
 	unsavedChanges,
@@ -60,10 +69,14 @@ export const ProvidersScreen: FC<ProvidersScreenProps> = ({
 	const [mode, setMode] = useState<FormMode>('list');
 	const [formValues, setFormValues] = useState<Record<string, string>>({});
 	const [activeField, setActiveField] = useState(0);
-	const [listIndex, setListIndex] = useState(0);
+	const [rawListIndex, setListIndex] = useState(0);
+	const [editingId, setEditingId] = useState<string | null>(null);
+	const [formError, setFormError] = useState<string | null>(null);
+	const { rows } = useWindowSize();
 
 	const providers = getProviders(config);
 	const providerKeys = Object.keys(providers);
+	const listIndex = clampIndex(rawListIndex, providerKeys.length);
 	const v2 = isConfigV2(config);
 
 	const handleFormInput = (
@@ -95,33 +108,57 @@ export const ProvidersScreen: FC<ProvidersScreenProps> = ({
 			}
 			return;
 		}
-		if (input && input.length === 1) {
+		const text = printable(input);
+		if (text) {
+			setFormError(null);
 			const fieldKey = PROVIDER_FIELDS[activeField].key;
 			setFormValues((prev) => ({
 				...prev,
-				[fieldKey]: (prev[fieldKey] ?? '') + input,
+				[fieldKey]: (prev[fieldKey] ?? '') + text,
 			}));
 		}
 	};
 
 	const submitForm = () => {
-		const providerId = formValues.id?.trim();
-		if (!providerId) return;
+		const field = (key: string) => formValues[key]?.trim() ?? '';
+		const providerId = field('id');
+		const problem = !providerId
+			? 'Provider ID is required'
+			: providerId !== editingId && providerId in providers
+				? `Provider "${providerId}" already exists`
+				: null;
+		if (problem) {
+			setFormError(problem);
+			setActiveField(0);
+			return;
+		}
 		const data: ProviderFormData = {
 			providerId,
-			name: formValues.name || providerId,
-			baseURL: formValues.baseURL,
-			apiKey: formValues.apiKey,
-			npmPackage: formValues.npm || (v2 ? 'aisdk:@ai-sdk/openai-compatible' : '@ai-sdk/openai-compatible'),
+			name: field('name'),
+			baseURL: field('baseURL'),
+			apiKey: field('apiKey'),
+			npmPackage: field('npm'),
 		};
-		if (mode === 'add') {
-			onAddProvider(data);
+		if (editingId === null) {
+			onAddProvider({ ...data, name: data.name || providerId });
+			setListIndex(providerKeys.length);
 		} else {
-			onUpdateProvider(data);
+			onUpdateProvider({ ...data, originalId: editingId });
 		}
+		setMode('list');
+	};
+
+	const openForm = (id: string | null, values: Record<string, string>) => {
+		onCancelDiscovery();
+		setEditingId(id);
+		setFormError(null);
+		setFormValues(values);
+		setActiveField(0);
+		setMode(id === null ? 'add' : 'edit');
 	};
 
 	useInput((input, key) => {
+		if (!inputActive) return;
 		if (mode === 'add' || mode === 'edit') {
 			handleFormInput(input, key);
 			return;
@@ -130,9 +167,9 @@ export const ProvidersScreen: FC<ProvidersScreenProps> = ({
 		if (key.ctrl || key.meta) return;
 
 		if (key.upArrow) {
-			setListIndex((prev) => Math.max(0, prev - 1));
+			setListIndex(clampIndex(listIndex - 1, providerKeys.length));
 		} else if (key.downArrow) {
-			setListIndex((prev) => Math.min(providerKeys.length - 1, prev + 1));
+			setListIndex(clampIndex(listIndex + 1, providerKeys.length));
 		} else if (key.return) {
 			const id = providerKeys[listIndex];
 			if (id) {
@@ -140,32 +177,31 @@ export const ProvidersScreen: FC<ProvidersScreenProps> = ({
 				setScreen('home');
 			}
 		} else if (input === 'a') {
-			setMode('add');
-			setFormValues({});
-			setActiveField(0);
+			openForm(null, {});
 		} else if (input === 'e') {
 			const id = providerKeys[listIndex];
 			if (id) {
 				const provider = providers[id];
 				if (provider) {
-					setMode('edit');
 					// Raw values so `{env:...}` references survive the round-trip
 					// instead of being written back as resolved secrets.
-					setFormValues({
+					openForm(id, {
 						id,
 						name: provider.name ?? '',
 						npm: getProviderPackage(provider) ?? '',
 						baseURL: getProviderBaseURLRaw(provider) ?? '',
 						apiKey: getProviderApiKeyRaw(provider) ?? '',
 					});
-					setActiveField(0);
 				}
 			}
 		} else if (input === 'd') {
 			const id = providerKeys[listIndex];
 			if (id) {
-				onDeleteProvider(id);
-				setListIndex((prev) => Math.min(prev, Math.max(0, providerKeys.length - 2)));
+				const modelCount = Object.keys(getProviderModels(config, id)).length;
+				onConfirm({
+					message: `Delete provider "${id}" and its ${modelCount} model(s)?`,
+					actions: [{ key: 'y', label: 'Delete', run: () => onDeleteProvider(id) }],
+				});
 			}
 		} else if (input === 'r') {
 			const id = providerKeys[listIndex];
@@ -210,12 +246,17 @@ export const ProvidersScreen: FC<ProvidersScreenProps> = ({
 					);
 				})}
 
+				{formError && <Text color="red">  ⚠ {formError}</Text>}
+
 				<Box marginTop={1} paddingLeft={1}>
 					<Text color="gray">  [Tab] next field  [Enter] submit  [Esc] cancel</Text>
 				</Box>
 			</Box>
 		);
 	};
+
+	// About 24 lines of surrounding UI and 9 per provider.
+	const { start, end } = visibleRange(listIndex, providerKeys.length, Math.max(1, Math.floor((rows - 24) / 9)));
 
 	const renderList = () => (
 		<Box flexDirection="column" padding={1}>
@@ -241,14 +282,15 @@ export const ProvidersScreen: FC<ProvidersScreenProps> = ({
 				</Box>
 			)}
 
+			<MoreRows direction="↑" count={start} />
 			{providerKeys.length === 0 ? (
 				<Text color="gray">  No providers configured. Press 'a' to add one.</Text>
 			) : (
-				providerKeys.map((id, i) => {
+				providerKeys.slice(start, end).map((id) => {
 					const provider = providers[id]!;
 					const models = getProviderModels(config, id);
 					const modelKeys = Object.keys(models);
-					const isSelected = i === listIndex;
+					const isSelected = id === providerKeys[listIndex];
 
 					return (
 						<Box
@@ -273,6 +315,7 @@ export const ProvidersScreen: FC<ProvidersScreenProps> = ({
 					);
 				})
 			)}
+			<MoreRows direction="↓" count={providerKeys.length - end} />
 
 			<Box borderStyle="round" borderColor="gray" flexDirection="column" padding={1} marginTop={1}>
 				<Text bold color="gray">  Actions </Text>
